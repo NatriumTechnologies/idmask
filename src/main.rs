@@ -47,6 +47,7 @@ fn require_root(cmd: &str) {
 }
 
 fn main() {
+    sys::reset_sigpipe();
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         if sys::is_interactive_tty() {

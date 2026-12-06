@@ -63,6 +63,8 @@ struct PollFd {
 }
 
 const POLLIN: i16 = 0x0001;
+const SIGPIPE: i32 = 13;
+const SIG_DFL: usize = 0;
 
 #[allow(non_camel_case_types)]
 type libc_char = core::ffi::c_char;
@@ -84,6 +86,15 @@ unsafe extern "C" {
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+/// Restore default Unix SIGPIPE behavior so piping to `head`/`grep` exits cleanly without panic.
+pub fn reset_sigpipe() {
+    // SAFETY: setting SIGPIPE to SIG_DFL is standard POSIX process initialization.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
 }
 
 /// Returns true if stdin has a byte ready within `timeout_ms` milliseconds.
