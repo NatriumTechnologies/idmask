@@ -14,7 +14,7 @@ use crate::config::{CONFIG_PATH, Config};
 use crate::snapshot::{DEFAULTS_PATH, DefaultsSnapshot};
 
 const USAGE: &str = "\
-idmask v0.2.0 — reversible system-wide hardware & system ID masking for Debian/Kali Linux
+idmask v0.3.0 — reversible system-wide hardware & system ID masking for Debian/Kali Linux
 
 USAGE:
   idmask                                 Open interactive terminal UI (when in a TTY)

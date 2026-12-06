@@ -33,16 +33,16 @@ Run `sudo idmask` (or `sudo idmask ui` / `sudo idmask tui`):
 
 | Key | Action |
 |---|---|
-| `↑` / `↓` or `j` / `k` | Navigate identifiers |
-| `Enter` / `e` | Edit selected ID value in modal (empty = unmask) |
-| `r` | Randomize selected ID |
-| `R` | Randomize ALL IDs |
-| `u` / `Delete` | Unset (revert) selected ID to real hardware value |
-| `a` | Apply all masks to live system (auto-saves defaults first) |
-| `x` | Restore all real hardware IDs & verify against saved defaults |
-| `s` | Save factory default hardware snapshot (`/etc/idmask/defaults.conf`) |
-| `b` | Toggle boot persistence (`idmask.service`) |
-| `q` / `Esc` | Quit |
+| **`1`** | **Mask All (ON)** — immediately masks all hardware IDs (auto-saves defaults first) |
+| **`2`** | **Restore Real (OFF)** — immediately unmounts all masks and verifies factory defaults |
+| **`3`** | **New Random** — generates a fresh random profile and applies it immediately |
+| **`4`** | **Boot ON/OFF** — toggles auto-start on boot (`idmask.service`) |
+| **`5`** / `Enter` | **Edit** — edit the highlighted ID value in a modal (clear to revert) |
+| **`Space`** | **Toggle Row ON/OFF** — instantly mask or unmask just the highlighted ID |
+| `↑` / `↓` | Move between hardware IDs |
+| `r` | Generate and apply a new random value for just the highlighted ID |
+| `s` | Save factory defaults snapshot (`/etc/idmask/defaults.conf`) |
+| **`6`** / `q` / `Esc` | Quit |
 
 *(Running `idmask` without `sudo` opens the TUI in safe read-only preview mode.)*
 
