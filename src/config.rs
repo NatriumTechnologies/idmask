@@ -9,6 +9,28 @@ use crate::sys::fill_random;
 
 pub const CONFIG_PATH: &str = "/etc/idmask/config.conf";
 
+pub const ALL_KEYS: &[&str] = &[
+    "machine_id",
+    "hostname",
+    "mac_wifi",
+    "mac_ethernet",
+    "product_uuid",
+    "product_serial",
+    "product_name",
+    "product_version",
+    "product_sku",
+    "product_family",
+    "board_serial",
+    "board_name",
+    "board_vendor",
+    "chassis_serial",
+    "chassis_vendor",
+    "sys_vendor",
+    "bios_vendor",
+    "bios_version",
+    "bios_date",
+];
+
 /// Supported `/sys/class/dmi/id/*` attributes that can be individually masked.
 pub const DMI_FIELDS: &[&str] = &[
     "product_uuid",
@@ -138,6 +160,42 @@ impl Config {
             write_opt(&mut out, field, self.dmi.get(field).map(String::as_str));
         }
         out
+    }
+
+    /// Read a configured value by key name.
+    pub fn get_field(&self, key: &str) -> Option<&str> {
+        match key {
+            "machine_id" | "machine-id" => self.machine_id.as_deref(),
+            "hostname" => self.hostname.as_deref(),
+            "mac_wifi" | "mac-wifi" => self.mac_wifi.as_deref(),
+            "mac_ethernet" | "mac-ethernet" | "mac_eth" => self.mac_ethernet.as_deref(),
+            other => self.dmi.get(other).map(String::as_str),
+        }
+    }
+
+    /// Randomize a single field by key name (used by the TUI `r` shortcut).
+    pub fn randomize_key(&mut self, key: &str) -> Result<String, String> {
+        let val = match key {
+            "machine_id" => gen_machine_id().map_err(|e| e.to_string())?,
+            "hostname" => gen_hostname().map_err(|e| e.to_string())?,
+            "mac_wifi" | "mac_ethernet" => gen_mac().map_err(|e| e.to_string())?,
+            "product_uuid" => gen_uuid_v4().map_err(|e| e.to_string())?,
+            "product_serial" => gen_serial("SN", 10).map_err(|e| e.to_string())?,
+            "product_sku" => gen_serial("SKU", 8).map_err(|e| e.to_string())?,
+            "board_serial" => gen_serial("MB", 12).map_err(|e| e.to_string())?,
+            "chassis_serial" => gen_serial("CH", 10).map_err(|e| e.to_string())?,
+            other if DMI_FIELDS.contains(&other) => {
+                let fresh = Self::generate_random().map_err(|e| e.to_string())?;
+                fresh
+                    .dmi
+                    .get(other)
+                    .cloned()
+                    .ok_or_else(|| format!("cannot generate '{other}'"))?
+            }
+            other => return Err(format!("unknown key '{other}'")),
+        };
+        self.set_field(key, &val)?;
+        Ok(val)
     }
 
     /// Set a single field with strict validation.

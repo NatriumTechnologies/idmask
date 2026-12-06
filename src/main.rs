@@ -1,23 +1,30 @@
-//! idmask — reversible, system-wide hardware & system identifier masking CLI for Debian/Kali Linux.
+//! idmask — reversible, system-wide hardware & system identifier masking CLI + TUI for Debian/Kali Linux.
 
 mod config;
 mod mask;
+mod snapshot;
 mod sys;
+mod tui;
 
 use std::env;
 use std::path::Path;
 use std::process;
 
 use crate::config::{CONFIG_PATH, Config};
+use crate::snapshot::{DEFAULTS_PATH, DefaultsSnapshot};
 
 const USAGE: &str = "\
-idmask — reversible system-wide hardware & system ID masking for Debian/Kali Linux
+idmask v0.2.0 — reversible system-wide hardware & system ID masking for Debian/Kali Linux
 
 USAGE:
+  idmask                                 Open interactive terminal UI (when in a TTY)
+  idmask ui | tui                        Open interactive terminal UI
   idmask status                          Show current visible IDs & mask state
+  idmask backup [--force]                Save real factory hardware IDs to /etc/idmask/defaults.conf
+  idmask defaults                        Show saved factory defaults vs current live values
   idmask init [--apply]                  Generate /etc/idmask/config.conf with random IDs
-  idmask apply                           Apply all configured masks (bind-mounts, MAC, hostname)
-  idmask restore                         Cleanly unmask everything back to real hardware IDs
+  idmask apply                           Apply all configured masks (auto-saves defaults first)
+  idmask restore                         Unmask everything, restore saved defaults & verify match
   idmask randomize [TARGET] [--apply]    Regenerate IDs (all|dmi|uuid|serials|machine-id|hostname|mac)
   idmask set <KEY> <VALUE> [--apply]     Set a specific ID in config (e.g. product_uuid, board_serial, mac)
   idmask unset <KEY> [--apply]           Remove a specific ID from config (restore real value)
@@ -42,7 +49,14 @@ fn require_root(cmd: &str) {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        print!("{USAGE}");
+        if sys::is_interactive_tty() {
+            if let Err(err) = tui::run() {
+                eprintln!("idmask: error: {err}");
+                process::exit(1);
+            }
+        } else {
+            print!("{USAGE}");
+        }
         return;
     };
 
@@ -51,7 +65,10 @@ fn main() {
             print!("{USAGE}");
             Ok(())
         }
+        "ui" | "tui" => tui::run(),
         "status" => mask::print_status().map_err(|e| e.to_string()),
+        "backup" | "save-defaults" => cmd_backup(&args[1..]),
+        "defaults" | "show-defaults" => mask::print_defaults(),
         "init" => cmd_init(&args[1..]),
         "apply" => cmd_apply(),
         "restore" => cmd_restore(),
@@ -69,16 +86,40 @@ fn main() {
     }
 }
 
+fn cmd_backup(args: &[String]) -> Result<(), String> {
+    require_root("backup");
+    let force = args.iter().any(|a| a == "--force" || a == "-f");
+    let path = Path::new(DEFAULTS_PATH);
+    if path.exists() && !force {
+        return Err(format!(
+            "{DEFAULTS_PATH} already exists (use `sudo idmask backup --force` after `restore` to overwrite)"
+        ));
+    }
+    let snap = DefaultsSnapshot::capture_real()?;
+    snap.save(path).map_err(|e| e.to_string())?;
+    println!(
+        "Saved factory default hardware snapshot to {DEFAULTS_PATH} ({} DMI fields, {} NICs, machine_id={}, hostname={})",
+        snap.dmi.len(),
+        snap.nics.len(),
+        snap.machine_id.as_deref().unwrap_or("<none>"),
+        snap.hostname.as_deref().unwrap_or("<none>")
+    );
+    Ok(())
+}
+
 fn cmd_init(args: &[String]) -> Result<(), String> {
     require_root("init");
     let apply_now = args.iter().any(|a| a == "--apply");
+    if let Ok(true) = snapshot::ensure_saved() {
+        println!("Auto-saved real factory defaults snapshot to {DEFAULTS_PATH}");
+    }
     let cfg = Config::generate_random().map_err(|e| e.to_string())?;
     cfg.save(Path::new(CONFIG_PATH)).map_err(|e| e.to_string())?;
     println!("Wrote fresh randomized profile to {CONFIG_PATH}");
     if apply_now {
         run_apply(&cfg)?;
     } else {
-        println!("Run `sudo idmask apply` to activate or edit {CONFIG_PATH} first.");
+        println!("Run `sudo idmask apply` (or `sudo idmask ui`) to activate or customize.");
     }
     Ok(())
 }
@@ -93,6 +134,9 @@ fn cmd_apply() -> Result<(), String> {
 
 fn run_apply(cfg: &Config) -> Result<(), String> {
     let rep = mask::apply(cfg).map_err(|e| e.to_string())?;
+    if rep.defaults_auto_saved {
+        println!("Auto-saved real factory defaults snapshot to {DEFAULTS_PATH}");
+    }
     println!(
         "Applied idmask: {} DMI field(s) masked ({} skipped), machine_id={}, hostname={}, nm_mac={}",
         rep.dmi_masked,
@@ -116,6 +160,12 @@ fn cmd_restore() -> Result<(), String> {
         rep.hostname_restored.as_deref().unwrap_or("unchanged"),
         rep.nm_mac_removed
     );
+    if rep.verified_matches + rep.verified_mismatches > 0 {
+        println!(
+            "Default snapshot verification: {} matched, {} mismatched ({DEFAULTS_PATH})",
+            rep.verified_matches, rep.verified_mismatches
+        );
+    }
     Ok(())
 }
 

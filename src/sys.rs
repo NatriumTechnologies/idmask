@@ -1,10 +1,10 @@
-//! Safe wrappers around Linux mount/hostname/euid syscalls, /proc/self/mountinfo,
-//! and CSPRNG bytes from /dev/urandom.
+//! Safe wrappers around Linux mount/hostname/euid syscalls, terminal raw mode,
+//! /proc/self/mountinfo parsing, and CSPRNG bytes from /dev/urandom.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,59 @@ const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
 const MNT_DETACH: i32 = 2;
+
+const STDIN_FILENO: i32 = 0;
+const STDOUT_FILENO: i32 = 1;
+const TCSANOW: i32 = 0;
+const TIOCGWINSZ: u64 = 0x5413;
+
+// Linux x86_64 termios flags
+const ICANON: u32 = 0x0000_0002;
+const ECHO: u32 = 0x0000_0008;
+const ISIG: u32 = 0x0000_0001;
+const IEXTEN: u32 = 0x0000_8000;
+const IXON: u32 = 0x0000_0400;
+const ICRNL: u32 = 0x0000_0100;
+const BRKINT: u32 = 0x0000_0002;
+const INPCK: u32 = 0x0000_0010;
+const ISTRIP: u32 = 0x0000_0020;
+const CS8: u32 = 0x0000_0030;
+const VMIN: usize = 6;
+const VTIME: usize = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 32],
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+
+#[allow(non_camel_case_types)]
+type libc_char = core::ffi::c_char;
 
 unsafe extern "C" {
     fn mount(
@@ -26,15 +79,100 @@ unsafe extern "C" {
     fn geteuid() -> u32;
     fn sethostname(name: *const libc_char, len: usize) -> i32;
     fn gethostname(name: *mut libc_char, len: usize) -> i32;
+    fn isatty(fd: i32) -> i32;
+    fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
 
-#[allow(non_camel_case_types)]
-type libc_char = core::ffi::c_char;
+/// Returns true if stdin has a byte ready within `timeout_ms` milliseconds.
+pub fn stdin_ready(timeout_ms: i32) -> bool {
+    let mut pfd = PollFd {
+        fd: STDIN_FILENO,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: valid PollFd pointer for 1 fd.
+    let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & POLLIN) != 0
+}
 
 /// Returns true if running as root (effective UID 0).
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and never fails.
     unsafe { geteuid() == 0 }
+}
+
+/// Returns true if both stdin and stdout are connected to a TTY.
+pub fn is_interactive_tty() -> bool {
+    // SAFETY: isatty is safe on standard file descriptors.
+    unsafe { isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1 }
+}
+
+/// Query terminal size `(cols, rows)` via `TIOCGWINSZ`, defaulting to `(100, 30)`.
+pub fn terminal_size() -> (usize, usize) {
+    let mut ws = Winsize::default();
+    // SAFETY: ws is a valid Winsize struct for TIOCGWINSZ.
+    let rc = unsafe { ioctl(STDOUT_FILENO, TIOCGWINSZ, &raw mut ws) };
+    if rc == 0 && ws.ws_col >= 40 && ws.ws_row >= 12 {
+        (ws.ws_col as usize, ws.ws_row as usize)
+    } else {
+        (100, 30)
+    }
+}
+
+/// RAII guard for raw terminal mode + alternate screen buffer.
+pub struct RawTerminal {
+    orig: Termios,
+}
+
+impl RawTerminal {
+    pub fn enter() -> io::Result<Self> {
+        let mut orig = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
+        };
+        // SAFETY: valid Termios pointer on STDIN_FILENO.
+        if unsafe { tcgetattr(STDIN_FILENO, &raw mut orig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut raw = orig;
+        raw.c_iflag &= !(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+        raw.c_cflag |= CS8;
+        raw.c_lflag &= !(ECHO | ICANON | IEXTEN | ISIG);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+
+        // SAFETY: applying modified Termios to STDIN_FILENO.
+        if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &raw const raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut out = io::stdout();
+        // Alternate screen buffer + hide cursor + clear screen
+        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = out.flush();
+        Ok(Self { orig })
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
+        // SAFETY: restoring original saved Termios state.
+        unsafe {
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw const self.orig);
+        }
+    }
 }
 
 /// Fill `buf` with cryptographically secure random bytes from `/dev/urandom`.
@@ -77,7 +215,6 @@ pub fn parse_mountinfo(text: &str) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
     for line in text.lines() {
         let mut fields = line.split(' ');
-        // mount_id, parent_id, major:minor, root, mount_point
         let Some(mp) = fields.nth(4) else { continue };
         out.insert(PathBuf::from(unescape_mount_path(mp)));
     }
@@ -180,7 +317,6 @@ pub fn bind_mount_readonly(source: &Path, target: &Path) -> io::Result<()> {
 pub fn unmount_all(target: &Path) -> io::Result<usize> {
     let canon = canonical_target(target);
     let mut removed = 0usize;
-    // Cap at 32 iterations as a safety guard against unexpected mount table anomalies.
     for _ in 0..32 {
         let active = active_mount_targets()?;
         if !active.contains(&canon) {
@@ -201,7 +337,6 @@ pub fn unmount_path(target: &Path) -> io::Result<()> {
         return Ok(());
     }
     let first_err = io::Error::last_os_error();
-    // If busy (EBUSY = 16), retry with MNT_DETACH so restore still succeeds cleanly.
     if first_err.raw_os_error() == Some(16) {
         let rc2 = unsafe { umount2(dst.as_ptr(), MNT_DETACH) };
         if rc2 == 0 {
@@ -220,11 +355,11 @@ mod tests {
     fn parses_mountinfo_targets_and_octal_escapes() {
         let sample = "\
 25 1 0:21 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw
-412 25 0:24 /idmask/dmi/product_uuid /sys/class/dmi/id/product_uuid ro,nosuid,nodev shared:18 - tmpfs tmpfs rw
+412 25 0:24 /idmask/dmi/product_uuid /sys/devices/virtual/dmi/id/product_uuid ro,nosuid,nodev shared:18 - tmpfs tmpfs rw
 413 25 0:24 /idmask/my\\040file /mnt/my\\040mount ro - tmpfs tmpfs rw
 ";
         let set = parse_mountinfo(sample);
-        assert!(set.contains(Path::new("/sys/class/dmi/id/product_uuid")));
+        assert!(set.contains(Path::new("/sys/devices/virtual/dmi/id/product_uuid")));
         assert!(set.contains(Path::new("/mnt/my mount")));
         assert!(!set.contains(Path::new("/etc/machine-id")));
     }

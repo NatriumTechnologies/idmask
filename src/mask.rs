@@ -1,11 +1,12 @@
-//! Core apply / restore / status / systemd management engine for idmask.
+//! Core apply / restore / status / defaults verification / systemd engine for idmask.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{CONFIG_PATH, Config, DMI_FIELDS};
+use crate::config::{ALL_KEYS, CONFIG_PATH, Config, DMI_FIELDS};
+use crate::snapshot::{DEFAULTS_PATH, DefaultsSnapshot, ensure_saved, is_virtual_nic};
 use crate::sys::{
     active_mount_targets, bind_mount_readonly, canonical_target, current_hostname,
     set_live_hostname, unmount_all,
@@ -19,6 +20,7 @@ const MACHINE_ID_PATH: &str = "/etc/machine-id";
 
 #[derive(Debug)]
 pub struct ApplyReport {
+    pub defaults_auto_saved: bool,
     pub dmi_masked: usize,
     pub dmi_skipped: usize,
     pub machine_id_masked: bool,
@@ -31,10 +33,32 @@ pub struct RestoreReport {
     pub unmounted: usize,
     pub hostname_restored: Option<String>,
     pub nm_mac_removed: bool,
+    pub verified_matches: usize,
+    pub verified_mismatches: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowState {
+    Masked,
+    Staged,
+    Real,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdRow {
+    pub key: &'static str,
+    pub state: RowState,
+    pub live_value: String,
+    pub configured_value: Option<String>,
+    pub default_value: Option<String>,
 }
 
 /// Apply every configured identifier mask cleanly and idempotently.
+/// Automatically saves the real default hardware snapshot to `/etc/idmask/defaults.conf`
+/// if one does not exist yet (and no masks are currently active).
 pub fn apply(cfg: &Config) -> io::Result<ApplyReport> {
+    let defaults_auto_saved = ensure_saved().unwrap_or(false);
+
     let runtime = Path::new(RUNTIME_DIR);
     let dmi_stage = runtime.join("dmi");
     fs::create_dir_all(&dmi_stage)?;
@@ -46,6 +70,7 @@ pub fn apply(cfg: &Config) -> io::Result<ApplyReport> {
     }
 
     let mut report = ApplyReport {
+        defaults_auto_saved,
         dmi_masked: 0,
         dmi_skipped: 0,
         machine_id_masked: false,
@@ -62,13 +87,11 @@ pub fn apply(cfg: &Config) -> io::Result<ApplyReport> {
                 continue;
             }
             let staged = dmi_stage.join(field);
-            // Unmount any existing bind-mount(s) first before replacing staged file
             unmount_all(&target)?;
             fs::write(&staged, format!("{value}\n"))?;
             bind_mount_readonly(&staged, &target)?;
             report.dmi_masked += 1;
         } else if target.exists() {
-            // Field was unset in config; unmount any prior mask
             unmount_all(&target)?;
         }
     }
@@ -89,12 +112,22 @@ pub fn apply(cfg: &Config) -> io::Result<ApplyReport> {
     let orig_host_file = runtime.join("orig-hostname");
     if let Some(new_host) = cfg.hostname.as_deref() {
         if !orig_host_file.exists() {
-            if let Ok(cur) = current_hostname() {
+            let fallback = DefaultsSnapshot::load(Path::new(DEFAULTS_PATH))
+                .ok()
+                .and_then(|s| s.hostname)
+                .or_else(|| current_hostname().ok());
+            if let Some(cur) = fallback {
                 let _ = fs::write(&orig_host_file, format!("{cur}\n"));
             }
         }
         set_live_hostname(new_host)?;
         report.hostname_masked = true;
+    } else if let Ok(saved) = fs::read_to_string(&orig_host_file) {
+        let orig = saved.trim();
+        if !orig.is_empty() {
+            let _ = set_live_hostname(orig);
+        }
+        let _ = fs::remove_file(&orig_host_file);
     }
 
     // 4. NetworkManager MAC address masking drop-in
@@ -109,12 +142,15 @@ pub fn apply(cfg: &Config) -> io::Result<ApplyReport> {
     Ok(report)
 }
 
-/// Completely undo all active idmask bind-mounts, MAC drop-in, and hostname changes.
+/// Completely undo all active idmask bind-mounts, MAC drop-in, and hostname changes,
+/// restoring the machine back to its saved default hardware identifiers and verifying them.
 pub fn restore() -> io::Result<RestoreReport> {
     let mut report = RestoreReport {
         unmounted: 0,
         hostname_restored: None,
         nm_mac_removed: false,
+        verified_matches: 0,
+        verified_mismatches: 0,
     };
 
     for &field in DMI_FIELDS {
@@ -129,10 +165,26 @@ pub fn restore() -> io::Result<RestoreReport> {
         report.unmounted += unmount_all(mid_target)?;
     }
 
+    // Restore hostname from /run/idmask/orig-hostname, falling back to /etc/idmask/defaults.conf or /etc/hostname
     let orig_host_file = Path::new(RUNTIME_DIR).join("orig-hostname");
-    if let Ok(saved) = fs::read_to_string(&orig_host_file) {
-        let orig = saved.trim().to_string();
-        if !orig.is_empty() {
+    let target_host = fs::read_to_string(&orig_host_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            DefaultsSnapshot::load(Path::new(DEFAULTS_PATH))
+                .ok()
+                .and_then(|s| s.hostname)
+        })
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(orig) = target_host {
+        if current_hostname().ok().as_deref() != Some(orig.as_str()) {
             set_live_hostname(&orig)?;
             report.hostname_restored = Some(orig);
         }
@@ -145,7 +197,142 @@ pub fn restore() -> io::Result<RestoreReport> {
     }
 
     let _ = fs::remove_dir_all(RUNTIME_DIR);
+
+    // Verify restored live values against saved factory defaults if present
+    if let Ok(snap) = DefaultsSnapshot::load(Path::new(DEFAULTS_PATH)) {
+        if let Some(ref expected) = snap.machine_id {
+            if read_trimmed(Path::new(MACHINE_ID_PATH)) == *expected {
+                report.verified_matches += 1;
+            } else {
+                report.verified_mismatches += 1;
+            }
+        }
+        if let Some(ref expected) = snap.hostname {
+            if current_hostname().ok().as_deref() == Some(expected.as_str()) {
+                report.verified_matches += 1;
+            } else {
+                report.verified_mismatches += 1;
+            }
+        }
+        for (field, expected) in &snap.dmi {
+            let p = Path::new(DMI_ROOT).join(field);
+            if p.exists() {
+                if read_trimmed(&p) == *expected {
+                    report.verified_matches += 1;
+                } else {
+                    report.verified_mismatches += 1;
+                }
+            }
+        }
+    }
+
     Ok(report)
+}
+
+/// Collect unified live, configured, and saved-default rows for both CLI and TUI views.
+pub fn collect_rows(cfg: &Config, defaults: Option<&DefaultsSnapshot>) -> Vec<IdRow> {
+    let active = active_mount_targets().unwrap_or_default();
+    let nm_active = read_nm_policies();
+    let mut rows = Vec::with_capacity(ALL_KEYS.len());
+
+    for &key in ALL_KEYS {
+        let configured = cfg.get_field(key).map(String::from);
+        let default_value = defaults.and_then(|d| d.get_key(key)).map(String::from);
+
+        let (is_masked, live_value) = match key {
+            "machine_id" => {
+                let m = active.contains(&canonical_target(Path::new(MACHINE_ID_PATH)));
+                (m, read_trimmed(Path::new(MACHINE_ID_PATH)))
+            }
+            "hostname" => {
+                let cur = current_hostname().unwrap_or_else(|_| "<error>".into());
+                let m = Path::new(RUNTIME_DIR).join("orig-hostname").exists()
+                    || default_value.as_deref().is_some_and(|d| d != cur);
+                (m, cur)
+            }
+            "mac_wifi" => {
+                let live_pol = nm_active.0.clone();
+                let m = live_pol.is_some();
+                let live = live_pol.unwrap_or_else(|| {
+                    first_nic_mac(true).unwrap_or_else(|| "<no wifi nic>".into())
+                });
+                (m, live)
+            }
+            "mac_ethernet" => {
+                let live_pol = nm_active.1.clone();
+                let m = live_pol.is_some();
+                let live = live_pol.unwrap_or_else(|| {
+                    first_nic_mac(false).unwrap_or_else(|| "<no eth nic>".into())
+                });
+                (m, live)
+            }
+            dmi_key => {
+                let p = Path::new(DMI_ROOT).join(dmi_key);
+                if !p.exists() {
+                    continue;
+                }
+                let m = active.contains(&canonical_target(&p));
+                (m, read_trimmed(&p))
+            }
+        };
+
+        let state = if is_masked {
+            if configured.as_deref().is_some_and(|c| c != live_value) {
+                RowState::Staged
+            } else {
+                RowState::Masked
+            }
+        } else if configured.is_some() {
+            RowState::Staged
+        } else {
+            RowState::Real
+        };
+
+        rows.push(IdRow {
+            key,
+            state,
+            live_value,
+            configured_value: configured,
+            default_value,
+        });
+    }
+    rows
+}
+
+fn read_nm_policies() -> (Option<String>, Option<String>) {
+    let Ok(text) = fs::read_to_string(NM_DROPIN_PATH) else {
+        return (None, None);
+    };
+    let mut wifi = None;
+    let mut eth = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("wifi.cloned-mac-address=") {
+            wifi = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("ethernet.cloned-mac-address=") {
+            eth = Some(v.trim().to_string());
+        }
+    }
+    (wifi, eth)
+}
+
+fn first_nic_mac(wifi: bool) -> Option<String> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_virtual_nic(name) {
+            continue;
+        }
+        let is_wl = name.starts_with("wl");
+        if wifi == is_wl {
+            let mac = read_trimmed(&p.join("address"));
+            let state = read_trimmed(&p.join("operstate"));
+            return Some(format!("{mac} ({name}, {state})"));
+        }
+    }
+    None
 }
 
 fn write_nm_mac_dropin(wifi: Option<&str>, eth: Option<&str>) -> io::Result<()> {
@@ -230,21 +417,26 @@ fn run_systemctl(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// Print a structured status table of every identifier, whether it is currently masked,
-/// and active network interface MAC addresses.
+/// Print structured status table of every identifier, state, live value, and saved default.
 pub fn print_status() -> io::Result<()> {
-    let active = active_mount_targets().unwrap_or_default();
+    let cfg = Config::load(Path::new(CONFIG_PATH)).unwrap_or_default();
+    let defaults = DefaultsSnapshot::load(Path::new(DEFAULTS_PATH)).ok();
     let cfg_exists = Path::new(CONFIG_PATH).exists();
     let boot_enabled = is_boot_enabled();
 
     println!("\x1b[1midmask status\x1b[0m");
     println!(
-        "  Config : {} ({})",
+        "  Config   : {} ({})",
         CONFIG_PATH,
         if cfg_exists { "present" } else { "not initialized — run `sudo idmask init`" }
     );
     println!(
-        "  Boot   : {}",
+        "  Defaults : {} ({})",
+        DEFAULTS_PATH,
+        if defaults.is_some() { "\x1b[32msaved\x1b[0m" } else { "\x1b[33mnot saved — run `sudo idmask backup`\x1b[0m" }
+    );
+    println!(
+        "  Boot     : {}",
         if boot_enabled {
             "\x1b[32menabled\x1b[0m (idmask.service)"
         } else {
@@ -252,84 +444,75 @@ pub fn print_status() -> io::Result<()> {
         }
     );
     println!();
-    println!("  {:<20} {:<10} {}", "IDENTIFIER", "STATE", "VISIBLE VALUE");
+    println!("  {:<18} {:<10} {}", "IDENTIFIER", "STATE", "VISIBLE VALUE");
     println!("  {}", "-".repeat(74));
 
-    // machine-id
-    let mid_masked = active.contains(&canonical_target(Path::new(MACHINE_ID_PATH)));
-    let mid_val = read_trimmed(Path::new(MACHINE_ID_PATH));
-    print_row("machine_id", mid_masked, &mid_val);
+    for row in collect_rows(&cfg, defaults.as_ref()) {
+        let badge = match row.state {
+            RowState::Masked => "\x1b[32mMASKED\x1b[0m    ",
+            RowState::Staged => "\x1b[33mSTAGED\x1b[0m    ",
+            RowState::Real => "\x1b[90mREAL\x1b[0m      ",
+        };
+        println!("  {:<18} {} {}", row.key, badge, row.live_value);
+    }
 
-    // hostname
-    let host_masked = Path::new(RUNTIME_DIR).join("orig-hostname").exists();
-    let host_val = current_hostname().unwrap_or_else(|_| "<error>".into());
-    print_row("hostname", host_masked, &host_val);
-
-    // NetworkManager MAC drop-in
-    let nm_masked = Path::new(NM_DROPIN_PATH).exists();
-    let nm_val = if nm_masked {
-        summarize_nm_dropin()
-    } else {
-        "real hardware MACs".into()
-    };
-    print_row("nm_mac_policy", nm_masked, &nm_val);
-
-    // Live NIC MACs
+    println!();
     if let Ok(entries) = fs::read_dir("/sys/class/net") {
         let mut ifaces: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         ifaces.sort();
         for p in ifaces {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == "lo" || name.starts_with("tun") || name.starts_with("wg") || name.starts_with("docker") {
+            if is_virtual_nic(name) {
                 continue;
             }
             let addr = read_trimmed(&p.join("address"));
             let state = read_trimmed(&p.join("operstate"));
-            println!("  {:<20} {:<10} {} ({})", format!("nic:{name}"), "LIVE", addr, state);
+            println!("  {:<18} {:<10} {} ({})", format!("nic:{name}"), "LIVE", addr, state);
         }
-    }
-
-    println!();
-    for &field in DMI_FIELDS {
-        let p = Path::new(DMI_ROOT).join(field);
-        if !p.exists() {
-            continue;
-        }
-        let masked = active.contains(&canonical_target(&p));
-        let val = read_trimmed(&p);
-        print_row(field, masked, &val);
     }
     Ok(())
 }
 
-fn print_row(name: &str, masked: bool, value: &str) {
-    let badge = if masked {
-        "\x1b[32mMASKED\x1b[0m    "
-    } else {
-        "\x1b[90mREAL\x1b[0m      "
+/// Print the saved factory/default hardware snapshot vs current live values.
+pub fn print_defaults() -> Result<(), String> {
+    let snap = DefaultsSnapshot::load(Path::new(DEFAULTS_PATH)).map_err(|e| {
+        format!("cannot load {DEFAULTS_PATH}: {e} (run `sudo idmask backup` first)")
+    })?;
+    println!("\x1b[1midmask saved factory defaults\x1b[0m ({DEFAULTS_PATH}, epoch={})", snap.saved_epoch);
+    println!();
+    println!("  {:<18} {:<10} {:<38} {}", "IDENTIFIER", "MATCH", "SAVED DEFAULT", "LIVE NOW");
+    println!("  {}", "-".repeat(96));
+
+    let show = |label: &str, saved: &str, live: &str| {
+        let badge = if saved == live {
+            "\x1b[32mMATCH\x1b[0m     "
+        } else {
+            "\x1b[33mDIFF\x1b[0m      "
+        };
+        println!("  {:<18} {} {:<38} {}", label, badge, saved, live);
     };
-    println!("  {:<20} {} {}", name, badge, value);
+
+    if let Some(ref mid) = snap.machine_id {
+        show("machine_id", mid, &read_trimmed(Path::new(MACHINE_ID_PATH)));
+    }
+    if let Some(ref host) = snap.hostname {
+        show("hostname", host, &current_hostname().unwrap_or_default());
+    }
+    for (nic, mac) in &snap.nics {
+        let live = read_trimmed(&Path::new("/sys/class/net").join(nic).join("address"));
+        show(&format!("nic:{nic}"), mac, &live);
+    }
+    for (field, val) in &snap.dmi {
+        let live = read_trimmed(&Path::new(DMI_ROOT).join(field));
+        show(field, val, &live);
+    }
+    Ok(())
 }
 
-fn read_trimmed(path: &Path) -> String {
+pub fn read_trimmed(path: &Path) -> String {
     match fs::read_to_string(path) {
         Ok(s) => s.trim().to_string(),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "<root-only>".into(),
         Err(_) => "<unavailable>".into(),
-    }
-}
-
-fn summarize_nm_dropin() -> String {
-    let Ok(text) = fs::read_to_string(NM_DROPIN_PATH) else {
-        return "configured".into();
-    };
-    let parts: Vec<&str> = text
-        .lines()
-        .filter(|l| l.contains("cloned-mac-address="))
-        .collect();
-    if parts.is_empty() {
-        "configured".into()
-    } else {
-        parts.join(", ")
     }
 }
