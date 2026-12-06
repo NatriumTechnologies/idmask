@@ -24,7 +24,7 @@ git clone https://github.com/NatriumTechnologies/idmask.git
 cd idmask
 cargo test
 cargo build --release
-sudo install -m 0755 target/release/idmask /usr/local/bin/idmask
+sudo install -m 0755 target/release/idmask /usr/bin/idmask
 ```
 
 ## Interactive Terminal UI
