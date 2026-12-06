@@ -1,0 +1,11 @@
+[package]
+name = "idmask"
+version = "0.1.0"
+edition = "2024"
+description = "Reversible, system-wide hardware and system identifier masking tool for Debian/Kali Linux"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
